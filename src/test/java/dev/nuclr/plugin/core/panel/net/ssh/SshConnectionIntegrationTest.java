@@ -122,6 +122,43 @@ class SshConnectionIntegrationTest {
 	}
 
 	@Test
+	void eachConnectionKeepsItsOwnHostKeyCheckOnTheSharedClient() throws IOException {
+		var config = new ServerConfig();
+		config.setHost("localhost");
+		config.setPort(port);
+		config.setUsername(USERNAME);
+		config.setAuthMethod(ServerConfig.AuthMethod.PASSWORD);
+		NetConnection.CredentialsProvider credentials = new NetConnection.CredentialsProvider() {
+			@Override
+			public String password(ServerConfig cfg, int retryIndex) {
+				return PASSWORD;
+			}
+
+			@Override
+			public String passphrase(ServerConfig cfg, int retryIndex) {
+				return null;
+			}
+		};
+		var asked = new AtomicInteger();
+		try (var trusting = connect();
+				var refusing = new SshConnection(config, (session, address, key) -> {
+					asked.incrementAndGet();
+					return false;
+				}, credentials)) {
+			trusting.ensureOpen();
+			org.junit.jupiter.api.Assertions.assertThrows(IOException.class, refusing::ensureOpen);
+			assertEquals(1, asked.get(), "the refusing connection's own verifier was asked");
+			assertFalse(refusing.isOpen());
+			assertTrue(trusting.isOpen(), "a refused key closes only its own connection");
+		}
+		// Closed connections leave the shared client working for the next one.
+		try (var again = connect()) {
+			again.ensureOpen();
+			assertTrue(again.isOpen());
+		}
+	}
+
+	@Test
 	void connectsAndAuthenticates() throws IOException {
 		try (SshConnection connection = connect()) {
 			connection.ensureOpen();

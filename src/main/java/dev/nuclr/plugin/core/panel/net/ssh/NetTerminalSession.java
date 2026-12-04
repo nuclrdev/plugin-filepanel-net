@@ -77,6 +77,18 @@ public final class NetTerminalSession implements NuclrTerminalSession {
 	 */
 	public static NetTerminalSession open(NetConnection connection, String remoteDir, int columns, int rows)
 			throws IOException {
+		return open(connection, remoteDir, columns, rows, true);
+	}
+
+	/**
+	 * Open a shell as {@link #open(NetConnection, String, int, int)} does, or one Commander
+	 * types nothing into: for a login that asks a question before any shell runs, such as
+	 * a new password, where a typed {@code cd} would be taken as the answer.
+	 *
+	 * @param prime whether to type the {@code cd} and the folder reporting into it
+	 */
+	public static NetTerminalSession open(NetConnection connection, String remoteDir, int columns, int rows,
+			boolean prime) throws IOException {
 
 		ChannelShell channel = ShellAccess.require(connection).shellChannel();
 		channel.setUsePty(true);
@@ -100,7 +112,9 @@ public final class NetTerminalSession implements NuclrTerminalSession {
 		}
 
 		var session = new NetTerminalSession(channel, connection.config().address());
-		session.primeShell(remoteDir);
+		if (prime) {
+			session.primeShell(remoteDir);
+		}
 		return session;
 	}
 

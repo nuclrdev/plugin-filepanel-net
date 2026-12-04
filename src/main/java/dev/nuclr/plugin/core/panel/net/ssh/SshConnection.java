@@ -32,6 +32,7 @@ import org.apache.sshd.client.channel.ChannelExec;
 import org.apache.sshd.client.channel.ChannelShell;
 import org.apache.sshd.client.keyverifier.ServerKeyVerifier;
 import org.apache.sshd.client.session.ClientSession;
+import org.apache.sshd.common.AttributeRepository;
 import org.apache.sshd.common.config.keys.FilePasswordProvider;
 import org.apache.sshd.common.session.SessionHeartbeatController;
 import org.apache.sshd.scp.client.ScpClient;
@@ -69,8 +70,26 @@ public final class SshConnection implements NetConnection, ShellAccess {
 	private final CredentialsProvider credentials;
 
 	private SshClient client;
+
+	/** Where a connection keeps its own host-key check, for the shared client to ask. */
+	private static final AttributeRepository.AttributeKey<ServerKeyVerifier> VERIFIER =
+			new AttributeRepository.AttributeKey<>();
+
+	/**
+	 * One client for every connection, for as long as Commander runs. A client of its own
+	 * per connection had to be stopped with it, which shuts its thread pool down while
+	 * Windows may still hold a read on the socket; that read's failure then lands on the
+	 * pool that is gone, on a thread nobody catches. Its threads are daemons.
+	 */
+	private static SshClient shared;
 	private ClientSession session;
 	private SftpFileSystem fileSystem;
+	/**
+	 * Why the server gave no SFTP, or {@code null} when it did. Commands and terminals
+	 * need only the session, so a server without it is still connected: only its files
+	 * cannot be browsed.
+	 */
+	private String noSftp;
 	private String home;
 
 	/**
@@ -98,7 +117,8 @@ public final class SshConnection implements NetConnection, ShellAccess {
 	 */
 	@Override
 	public synchronized boolean isOpen() {
-		return session != null && session.isOpen() && fileSystem != null && fileSystem.isOpen();
+		return session != null && session.isOpen()
+				&& (fileSystem != null ? fileSystem.isOpen() : noSftp != null);
 	}
 
 	@Override
@@ -114,20 +134,30 @@ public final class SshConnection implements NetConnection, ShellAccess {
 
 		log.info("Connecting to {} ...", config.address());
 
-		client = SshClient.setUpDefaultClient();
-		client.setServerKeyVerifier(keyVerifier);
-		client.setSessionHeartbeat(SessionHeartbeatController.HeartbeatType.IGNORE, HEARTBEAT);
-		client.start();
+		client = sharedClient();
 
 		try {
-			session = client.connect(config.getUsername(), config.getHost(), config.getPort())
+			// The host key is checked by this connection's own verifier, which goes with it.
+			session = client.connect(config.getUsername(), config.getHost(), config.getPort(),
+					AttributeRepository.ofKeyValuePair(VERIFIER, keyVerifier))
 					.verify(CONNECT_TIMEOUT)
 					.getSession();
 
 			authenticate();
 
-			fileSystem = new SftpFileSystemProvider(client).newFileSystem(session);
-			home = resolveHome();
+			try {
+				fileSystem = new SftpFileSystemProvider(client).newFileSystem(session);
+				home = resolveHome();
+			} catch (IOException e) {
+				if (!session.isOpen()) {
+					throw e;
+				}
+				// A fresh or minimal server may have no sftp-server; commands still run.
+				noSftp = e.getMessage() == null ? e.toString() : e.getMessage();
+				fileSystem = null;
+				log.warn("No SFTP on {}, connected for commands only: {}", config.address(), noSftp);
+				home = homeByCommand();
+			}
 
 			log.info("Connected to {} (home: {})", config.address(), home);
 
@@ -135,6 +165,22 @@ public final class SshConnection implements NetConnection, ShellAccess {
 			closeQuietly();
 			throw translate(e);
 		}
+	}
+
+	private static synchronized SshClient sharedClient() {
+		if (shared == null || !shared.isStarted()) {
+			var client = SshClient.setUpDefaultClient();
+			client.setServerKeyVerifier((session, address, key) -> {
+				var context = session instanceof ClientSession clientSession ? clientSession.getConnectionContext() : null;
+				var verifier = context == null ? null : context.getAttribute(VERIFIER);
+				// A session that came with no verifier is trusted with nothing.
+				return verifier != null && verifier.verifyServerKey(session, address, key);
+			});
+			client.setSessionHeartbeat(SessionHeartbeatController.HeartbeatType.IGNORE, HEARTBEAT);
+			client.start();
+			shared = client;
+		}
+		return shared;
 	}
 
 	private void authenticate() throws IOException {
@@ -191,6 +237,20 @@ public final class SshConnection implements NetConnection, ShellAccess {
 		return "/";
 	}
 
+	private String homeByCommand() {
+		try {
+			// A login that prints a banner puts it first: pwd's answer is the last line.
+			var said = session.executeRemoteCommand("pwd").strip();
+			var last = said.lines().reduce((first, next) -> next).orElse("").strip();
+			if (last.startsWith("/")) {
+				return RemotePaths.normalize(last);
+			}
+		} catch (IOException e) {
+			log.debug("Cannot resolve remote home for {}: {}", config.address(), e.getMessage());
+		}
+		return "/";
+	}
+
 	@Override
 	public synchronized String home() {
 		return home != null ? home : "/";
@@ -206,6 +266,10 @@ public final class SshConnection implements NetConnection, ShellAccess {
 	@Override
 	public synchronized SftpFileSystem fileSystem() throws IOException {
 		ensureOpen();
+		if (fileSystem == null) {
+			throw new IOException("The server " + config.address() + " does not offer SFTP, so its files cannot be"
+					+ " browsed (" + noSftp + "). Commands and terminals still work.");
+		}
 		return fileSystem;
 	}
 
@@ -457,6 +521,7 @@ public final class SshConnection implements NetConnection, ShellAccess {
 			}
 			fileSystem = null;
 		}
+		noSftp = null;
 		if (session != null) {
 			try {
 				session.close(true);
@@ -465,14 +530,8 @@ public final class SshConnection implements NetConnection, ShellAccess {
 			}
 			session = null;
 		}
-		if (client != null) {
-			try {
-				client.stop();
-			} catch (RuntimeException e) {
-				log.debug("Error stopping SSH client for {}: {}", config.address(), e.getMessage());
-			}
-			client = null;
-		}
+		// The client is shared by every connection, and stays.
+		client = null;
 	}
 
 }

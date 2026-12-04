@@ -150,6 +150,9 @@ public final class NetFilePanelPlugin implements FilePanelNuclrPlugin {
 		this.context = context;
 		this.currentFolder = NetVirtualResource.root();
 		NetEditService.instance(context);
+		if (context != null) {
+			dev.nuclr.plugin.core.panel.net.actions.AgentChannels.install(context.getEventBus());
+		}
 		log.info("Net panel plugin loaded");
 	}
 

@@ -197,7 +197,7 @@ public final class NetActions {
 	// net.servers.list
 	// =========================================================================
 
-	private Map<String, Object> serversList() {
+	Map<String, Object> serversList() {
 		var servers = new ArrayList<Map<String, Object>>();
 		for (ServerConfig config : store.load()) {
 			var server = new LinkedHashMap<String, Object>();
@@ -826,7 +826,7 @@ public final class NetActions {
 				+ " saved servers; use the id from net.servers.list instead.");
 	}
 
-	private NetConnection connect(ServerConfig config) throws ActionException {
+	NetConnection connect(ServerConfig config) throws ActionException {
 		try {
 			return opener.open(config);
 		} catch (IOException e) {
